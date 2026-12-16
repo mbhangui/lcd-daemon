@@ -1,0 +1,82 @@
+name: lcd-daemon obs trigger
+
+on:
+  push:
+    paths:
+      - '**'
+      - '**/prepare_obs'
+      - '**/catChangeLog'
+      - .github/workflows/lcd-daemon-obs.yml
+      - '!**/obs/*'
+      - '!**/doc/*'
+      - '!**.md'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+    - name: checkout_lcd-daemon
+      uses: actions/checkout@v4
+    - name: checkout_qmail
+      uses: actions/checkout@v4
+      with:
+        repository: mbhangui/libqmail
+        path: libqmail
+
+    - name: install_qmail
+      run: |
+        sudo apt-get update; sudo apt-get install libssl-dev
+        cd libqmail; ./default.configure; make; sudo make install-strip
+    - name: prepare obs
+      run: |
+        ./prepare_obs lcd-daemon
+
+    - uses: actions/upload-artifact@v4
+      with:
+        name: lcd-daemon
+        path: ~/stage
+
+    - shell: bash
+      name: trigger_obs
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        OBS_TOKEN: ${{ secrets.OBS_TOKEN_LCD_DAEMON }}
+      run: |
+        # create gpg environment
+        echo "Importing gpg key"
+        echo "${{secrets.software_key}}" | gpg --batch --import
+        # create archive and detached signature
+        cd ~/stage
+        tar cvfz "$GITHUB_WORKSPACE/lcd-daemon-obs.tar.gz" *
+        echo "${{secrets.software_passphrase}}" | gpg2 --pinentry-mode loopback \
+          --passphrase-fd 0 --default-key "${{secrets.software_user}}" \
+          -o "$GITHUB_WORKSPACE/lcd-daemon-obs.sig" --detach-sig "$GITHUB_WORKSPACE/lcd-daemon-obs.tar.gz"
+
+        # Return to git repo so gh detects the repository
+        cd "$GITHUB_WORKSPACE"
+
+        # Publish to GitHub Release tag 'obs-lcd-daemon'
+        TAG="obs-lcd-daemon"
+        if ! gh release view "$TAG" >/dev/null 2>&1; then
+          gh release create "$TAG" \
+            --title "OBS Build Artifacts: lcd-daemon" \
+            --notes "Automated build artifacts for openSUSE Build Service" \
+            --prerelease
+        fi
+        gh release upload "$TAG" \
+          "$GITHUB_WORKSPACE/lcd-daemon-obs.tar.gz" \
+          "$GITHUB_WORKSPACE/lcd-daemon-obs.sig" \
+          --clobber
+
+        # Trigger OBS rebuild for home:mbhangui:raspi/lcd-daemon
+        if [ -n "$OBS_TOKEN" ]; then
+          curl -f -s -X POST -H "Authorization: Token $OBS_TOKEN" \
+            "https://opensuse.org"
+        fi
+
+        rm -f "$GITHUB_WORKSPACE/lcd-daemon-obs.tar.gz" "$GITHUB_WORKSPACE/lcd-daemon-obs.sig"
+        rm -rf ~/stage
